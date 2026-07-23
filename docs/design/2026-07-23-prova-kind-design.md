@@ -43,8 +43,12 @@ factory  = "cluster"
 requires = ["kind", "docker"]
 ```
 
-`requires` is the environment gate: without the `kind` binary or a Docker daemon, dependent tests
+`requires` is the environment gate: without the `kind` or `docker` binary on `PATH`, dependent tests
 **skip with a reason** rather than failing deep inside the factory.
+
+Verified 2026-07-23 against prova 0.9.0 — bare binary names resolve as capabilities, a missing one
+skips with `requires "<name>" (unavailable)`, and skips do not fail the run (exit `0`). Daemon-down
+behavior is a separate question, noted under Error handling.
 
 ## API
 
@@ -127,7 +131,8 @@ Every property here exists to guarantee the plugin cannot disturb a developer's 
 
 | Failure | Behavior |
 |---|---|
-| `kind` or Docker absent | `requires` gate → test skips with a reason, never fails |
+| `kind` or `docker` missing from `PATH` | `requires` gate → test skips with a reason, never fails (verified 2026-07-23) |
+| Docker binary present but daemon down | **Unverified.** `requires` is known to gate on PATH presence; whether it also probes daemon liveness has not been tested. If it does not, `kind create` fails rather than skipping. Confirm before relying on it in CI |
 | `image` and `k8s_version` both passed | Raises immediately, before any shell call |
 | Create fails or times out | `assert` with kind's stderr included; deferred teardown reaps the partial cluster |
 | `load_image` on a missing tag | Raises with kind's stderr |
