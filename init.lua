@@ -1,34 +1,253 @@
--- prova-kind — Prova Kind Plugin.
+-- prova-kind — provision a real Kubernetes cluster (kind: Kubernetes-IN-Docker) as a Prova topology.
 --
--- A Prova plugin is just a module: `require("kind")` returns this table, and whatever you hang
--- on it is the plugin's API. That's the entire contract — everything below is a starting point to
--- replace.
+-- A cluster is where you black-box test what only a control plane can host: an operator's
+-- reconcile loop, a CRD's admission path, a Helm chart's probes as the kubelet actually reads
+-- them. This drives the `kind` / `kubectl` CLIs through `shell.run` — the same shape as the
+-- docker-exec plugins, just a different CLI — and is gated by `requires = { "kind", "docker" }`
+-- in the advertisement (prova.toml), so a machine without them skips cleanly rather than failing
+-- deep inside a factory.
 --
 --   local kind = require("kind")
---   kind.greet("world")            -- → "hello, world"
+--   local c = kind.cluster(ctx)                     -- create; deleted on scope teardown
+--   c:load_image("my-operator:test")                -- make a locally-built image visible to nodes
+--   c:apply(manifest_yaml)                          -- kubectl apply -f -
+--   c:wait("condition=Available", "deploy/op")      -- readiness, never a sleep
+--   local url = c:port_forward("deploy/op", 9090)   -- "http://127.0.0.1:<free port>"
+--   http.get(url .. "/healthz")
 --
--- Two common shapes, when you're ready for them:
---
---   • A RESOURCE — an ephemeral container the suite talks to (docker-exec, zero native code):
---       local kind = prova.containerized{
---         name = "kind", image = "…", port = 1234,
---         url    = function(host_port) return "tcp://127.0.0.1:" .. host_port end,
---         client = function(url, opts, container) return make_client(container) end,
---       }
---     A consumer then does `require("kind").container(ctx)`.
---
---   • A TOPOLOGY — a whole environment `prova up` can stand up. Advertise it in prova.toml:
---       [[plugin.topologies]]
---       name     = "…"        # the public name a project references in [topologies]
---       factory  = "…"        # the field on THIS table it resolves to
---       requires = ["…"]      # tools/daemons it needs — gates `prova up` and any test that uses it
---     and export that factory as `function(ctx, opts) … end` returning the live environment.
+-- WHY A WHOLE CLUSTER, NOT A MOCKED API SERVER: a Kubernetes client does discovery, then opens
+-- long-lived watches with resourceVersion bookkeeping. Faking that faithfully costs more than
+-- running the real thing, and a proof against a fake API server stops being evidence that the
+-- operator works. `kind` is the real control plane, disposable, in Docker.
 
 local kind = {}
 
---- Replace me with the plugin's real API.
-function kind.greet(who)
-  return "hello, " .. tostring(who)
+-- A cluster name unique per invocation, so concurrent suites never collide. kind names become
+-- Docker container names and a kubeconfig context, so keep them to [a-z0-9-].
+local seq = 0
+local function next_seq()
+  seq = seq + 1
+  return seq
+end
+
+local function unique_name(prefix)
+  return string.format("%s-%d-%d", prefix or "prova", os.time(), next_seq())
+end
+
+-- `kubectl` with this cluster's kubeconfig AND context pinned. Never relies on the ambient
+-- KUBECONFIG or the user's current-context: a proof that silently retargets the developer's
+-- production cluster is the one failure mode this plugin must make impossible.
+local function kubectl_argv(cluster, argv)
+  local cmd = { "kubectl", "--kubeconfig", cluster.kubeconfig, "--context", cluster.context }
+  for _, a in ipairs(argv) do
+    cmd[#cmd + 1] = tostring(a)
+  end
+  return cmd
+end
+
+--- Provision a disposable kind cluster and return a driveable handle. Teardown (`kind delete
+--- cluster`) is tied to `ctx`, and is registered BEFORE creation so a create that dies part-way
+--- still has its partial cluster cleaned up.
+---
+--- @param ctx   the topology/test context (for `:manage` / `:defer`)
+--- @param opts  { name?: string, image?: string, config?: string, timeout?: string, wait?: string }
+---              `image`   — node image, e.g. "kindest/node:v1.32.0" (pins the K8s version)
+---              `config`  — path to a kind Cluster config YAML (multi-node, extra port mappings)
+---              `wait`    — how long `kind create` waits for the control plane (default "120s")
+---              `timeout` — ceiling for the create itself (default "300s")
+--- @return      prova.KindCluster
+function kind.cluster(ctx, opts)
+  opts = opts or {}
+  local name = opts.name or unique_name("prova-kind")
+  local dir = fs.tempdir()
+  local kubeconfig = dir .. "/kubeconfig"
+
+  local cluster = {
+    name = name,
+    kubeconfig = kubeconfig,
+    -- kind always names the context "kind-<cluster name>".
+    context = "kind-" .. name,
+    dir = dir,
+  }
+
+  -- Teardown first: a create that dies half-way still leaves nodes behind, and `kind delete` is
+  -- idempotent, so registering early is free and always correct.
+  ctx:defer(function()
+    shell.run({ "kind", "delete", "cluster", "--name", name })
+    fs.remove_all(dir)
+  end)
+
+  local create = { "kind", "create", "cluster", "--name", name, "--kubeconfig", kubeconfig }
+  if opts.image then
+    create[#create + 1] = "--image"
+    create[#create + 1] = opts.image
+  end
+  if opts.config then
+    create[#create + 1] = "--config"
+    create[#create + 1] = opts.config
+  end
+  create[#create + 1] = "--wait"
+  create[#create + 1] = opts.wait or "120s"
+
+  local r = shell.run(create, { timeout = opts.timeout or "300s" })
+  assert(r:ok(), "kind create cluster " .. name .. " failed:\n" .. (r.stderr or ""))
+
+  --- Run `kubectl` against THIS cluster. Returns stdout; raises on a non-zero exit carrying
+  --- stderr — a failed `apply` should say what the API server rejected, not just "failed".
+  --- @param argv string[]  e.g. { "get", "pods", "-o", "name" }
+  --- @return string stdout
+  function cluster:kubectl(argv, run_opts)
+    local res = shell.run(kubectl_argv(self, argv), run_opts or {})
+    assert(res:ok(), "kubectl " .. table.concat(argv, " ") .. " failed:\n" .. (res.stderr or ""))
+    return res.stdout
+  end
+
+  --- Like `:kubectl`, but hands back the raw result instead of raising — for cases where a
+  --- non-zero exit is the expected answer ("does this resource NOT exist yet?").
+  --- @param argv string[]
+  --- @return prova.ShellResult
+  function cluster:try_kubectl(argv, run_opts)
+    return shell.run(kubectl_argv(self, argv), run_opts or {})
+  end
+
+  --- Make a locally-built image available to the cluster's nodes. Without this, a Pod referencing
+  --- a local tag fails ImagePullBackOff — the single most common kind mistake.
+  --- @param ref string  an image ref that exists in the host's Docker daemon
+  function cluster:load_image(ref)
+    local res = shell.run(
+      { "kind", "load", "docker-image", ref, "--name", self.name },
+      { timeout = "300s" }
+    )
+    assert(res:ok(), "kind load docker-image " .. ref .. " failed:\n" .. (res.stderr or ""))
+    return self
+  end
+
+  --- `kubectl apply` with `yaml` written to a temp file. Accepts multi-document YAML.
+  --- @param yaml string
+  function cluster:apply(yaml)
+    local path = string.format("%s/apply-%d.yaml", dir, next_seq())
+    fs.write(path, yaml)
+    return self:apply_file(path)
+  end
+
+  --- `kubectl apply -f <path>` — a file or a directory of manifests.
+  --- @param path string
+  function cluster:apply_file(path)
+    self:kubectl({ "apply", "-f", path })
+    return self
+  end
+
+  --- `kubectl wait` — the readiness primitive. Retries the real condition; never a sleep.
+  --- `target` may carry a selector ("pod -l app=op"), so it is split on whitespace into argv.
+  --- @param condition string  e.g. "condition=Available", "condition=Ready"
+  --- @param target string     e.g. "deploy/my-operator", "pod -l app=my-operator"
+  --- @param wait_opts { timeout?: string, namespace?: string }?
+  function cluster:wait(condition, target, wait_opts)
+    wait_opts = wait_opts or {}
+    local timeout = wait_opts.timeout or "180s"
+    local argv = { "wait", "--for=" .. condition }
+    for word in tostring(target):gmatch("%S+") do
+      argv[#argv + 1] = word
+    end
+    argv[#argv + 1] = "--timeout=" .. timeout
+    if wait_opts.namespace then
+      argv[#argv + 1] = "-n"
+      argv[#argv + 1] = wait_opts.namespace
+    end
+    self:kubectl(argv, { timeout = timeout })
+    return self
+  end
+
+  --- Forward a cluster-side port to a free port on the host and return the base URL. The
+  --- forwarder is a spawned process tied to `ctx`, and this does not return until the local port
+  --- actually answers — so the caller never races the tunnel.
+  ---
+  --- `probe` is the path used to decide the tunnel is live (default "/"). Any HTTP answer counts,
+  --- including a 404: this is proving the TUNNEL, not the route. Pass a path the target serves if
+  --- your app 500s on unknown paths.
+  --- @param target string       e.g. "deploy/my-operator", "svc/my-operator"
+  --- @param remote_port integer
+  --- @param fwd_opts { namespace?: string, timeout?: string, probe?: string }?
+  --- @return string base_url  "http://127.0.0.1:<port>"
+  function cluster:port_forward(target, remote_port, fwd_opts)
+    fwd_opts = fwd_opts or {}
+    local local_port = net.free_port()
+    local argv = { "port-forward", target, string.format("%d:%d", local_port, remote_port) }
+    if fwd_opts.namespace then
+      argv[#argv + 1] = "-n"
+      argv[#argv + 1] = fwd_opts.namespace
+    end
+
+    local proc = shell.spawn(kubectl_argv(self, argv))
+    ctx:defer(function()
+      proc:stop()
+    end)
+
+    -- The tunnel is up when something answers through it. `kubectl port-forward` prints
+    -- "Forwarding from ..." before the listener is reliably connectable, so probe, don't parse.
+    local base = "http://127.0.0.1:" .. local_port
+    local probe = base .. (fwd_opts.probe or "/")
+    prova.retry(function()
+      -- `retry` polls for a TRUTHY RETURN, so this must return, not merely assert. Any HTTP answer
+      -- means the tunnel carried a request end to end — a 404 counts; we are proving the tunnel,
+      -- not the route.
+      return http.get(probe, { timeout = "2s" }) ~= nil
+    end, { timeout = fwd_opts.timeout or "60s" })
+
+    return base
+  end
+
+  --- Pod logs for a target — the first thing you want when readiness fails. Never raises: this is
+  --- diagnostic, and a failure to read logs must not mask the failure you are diagnosing.
+  --- @param target string  e.g. "deploy/my-operator"
+  --- @param log_opts { namespace?: string, tail?: integer }?
+  --- @return string
+  function cluster:logs(target, log_opts)
+    log_opts = log_opts or {}
+    local argv = { "logs", target, "--tail=" .. tostring(log_opts.tail or 200) }
+    if log_opts.namespace then
+      argv[#argv + 1] = "-n"
+      argv[#argv + 1] = log_opts.namespace
+    end
+    return self:try_kubectl(argv).stdout or ""
+  end
+
+  return cluster
+end
+
+--- Whether a kind cluster of this name already exists — for attaching to a cluster someone else
+--- stood up rather than provisioning one.
+--- @param name string
+--- @return boolean
+function kind.exists(name)
+  local res = shell.run({ "kind", "get", "clusters" })
+  if not res:ok() then
+    return false
+  end
+  for line in (res.stdout or ""):gmatch("[^\r\n]+") do
+    if line:gsub("%s", "") == name then
+      return true
+    end
+  end
+  return false
+end
+
+--- The names of every kind cluster currently on this machine.
+--- @return string[]
+function kind.clusters()
+  local names = {}
+  local res = shell.run({ "kind", "get", "clusters" })
+  if not res:ok() then
+    return names
+  end
+  for line in (res.stdout or ""):gmatch("[^\r\n]+") do
+    local n = line:gsub("%s", "")
+    -- kind prints this to stdout when there are none.
+    if n ~= "" and n ~= "Nokindclustersfound." then
+      names[#names + 1] = n
+    end
+  end
+  return names
 end
 
 return kind

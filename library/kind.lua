@@ -1,14 +1,81 @@
 ---@meta kind
---- prova-kind — Prova Kind Plugin.
+--- prova-kind — provision a real Kubernetes cluster (kind) as a topology.
 ---
 --- Editor-only type stub for `require("kind")`: it gives consumers completion and signatures
 --- and ships nothing at runtime. Keep it in sync with init.lua's public API as the plugin grows.
 
+---@class prova.KindCluster
+---@field name string        # the kind cluster name (also its Docker container name prefix)
+---@field kubeconfig string  # absolute path to this cluster's kubeconfig — pass to anything you boot
+---@field context string     # "kind-<name>" — the context every :kubectl call pins
+---@field dir string         # the temp dir holding the kubeconfig and any applied manifests
+local KindCluster = {}
+
+--- Run `kubectl` against THIS cluster (kubeconfig + context pinned). Raises on a non-zero exit,
+--- carrying stderr.
+---@param argv string[]
+---@param run_opts prova.ShellOpts?
+---@return string stdout
+function KindCluster:kubectl(argv, run_opts) end
+
+--- Like `:kubectl` but returns the raw result instead of raising — for when a non-zero exit is the
+--- expected answer.
+---@param argv string[]
+---@param run_opts prova.ShellOpts?
+---@return prova.ShellResult
+function KindCluster:try_kubectl(argv, run_opts) end
+
+--- Make a locally-built image available to the cluster's nodes (`kind load docker-image`).
+--- Without this, a Pod referencing a local tag fails ImagePullBackOff.
+---@param ref string
+---@return prova.KindCluster
+function KindCluster:load_image(ref) end
+
+--- `kubectl apply` with this YAML (multi-document accepted).
+---@param yaml string
+---@return prova.KindCluster
+function KindCluster:apply(yaml) end
+
+--- `kubectl apply -f <path>` — a file or a directory of manifests.
+---@param path string
+---@return prova.KindCluster
+function KindCluster:apply_file(path) end
+
+--- `kubectl wait` — the readiness primitive. `target` may carry a selector ("pod -l app=op").
+---@param condition string
+---@param target string
+---@param wait_opts { timeout?: string, namespace?: string }?
+---@return prova.KindCluster
+function KindCluster:wait(condition, target, wait_opts) end
+
+--- Forward a cluster-side port to a free host port; returns the base URL once it answers.
+---@param target string
+---@param remote_port integer
+---@param fwd_opts { namespace?: string, timeout?: string, probe?: string }?
+---@return string base_url
+function KindCluster:port_forward(target, remote_port, fwd_opts) end
+
+--- Pod logs for a target. Never raises — diagnostic only.
+---@param target string
+---@param log_opts { namespace?: string, tail?: integer }?
+---@return string
+function KindCluster:logs(target, log_opts) end
+
 local kind = {}
 
---- Greet someone. Replace this with the plugin's real API.
----@param who string
----@return string
-function kind.greet(who) end
+--- Provision a disposable kind cluster; deleted on `ctx` teardown.
+---@param ctx any
+---@param opts { name?: string, image?: string, config?: string, timeout?: string, wait?: string }?
+---@return prova.KindCluster
+function kind.cluster(ctx, opts) end
+
+--- Whether a kind cluster of this name already exists.
+---@param name string
+---@return boolean
+function kind.exists(name) end
+
+--- The names of every kind cluster currently on this machine.
+---@return string[]
+function kind.clusters() end
 
 return kind

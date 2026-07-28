@@ -3,17 +3,25 @@
 # init.lua; prove it in proofs/; ship both together.
 [plugin]
 name        = "kind"
-description = "Prova Kind Plugin"
+description = "Provision a real Kubernetes cluster (kind) as a topology — black-box test operators, CRDs, and chart probes against a live control plane"
 license     = "MIT"
 
+# The public topology contract. A project references `cluster` in its [topologies]; the `factory` is
+# this plugin's own detail. `requires` is the environment gate — on a machine without kind, kubectl,
+# or a Docker daemon, `prova up` and any test using it skip cleanly instead of failing deep inside
+# the factory.
+[[plugin.topologies]]
+name     = "cluster"
+factory  = "cluster"
+requires = ["kind", "kubectl", "docker"]
+
 # The range of prova versions this plugin is built against; a consumer is checked against it.
+# Authored and proven against 0.13 — deliberately not claiming compatibility that has not been run.
 [requires]
-prova = ">=0.3"
+prova = ">=0.13"
 
 # Resolve THIS plugin from its own directory, so the self-tests can `require("kind")` exactly as
-
 # a consumer would. A CONSUMER instead pins it by source — a released tag:
 #   kind = { git = "https://github.com/prova-rs/prova-kind", tag = "v1" }
-
 [plugins]
 kind = { path = "." }

@@ -1,13 +1,19 @@
 # prova-kind
 
-A plugin for [Prova](https://github.com/prova-rs/prova) — Prova Kind Plugin.
+A plugin for [Prova](https://github.com/prova-rs/prova) — provision a real Kubernetes cluster
+([kind](https://kind.sigs.k8s.io): Kubernetes-IN-Docker) as a topology.
 
-In Prova a **package** is one `prova.toml`-rooted unit; it can act as a **plugin** (exports a
-namespace) and a **suite** (runs its own proofs). This repo is such a package — author the plugin in
-`init.lua`, prove it in `proofs/`, ship both.
+A cluster is where you black-box test what only a control plane can host: an operator's reconcile
+loop, a CRD's admission path, a Helm chart's probes as the kubelet actually reads them.
+
+## Why a real cluster, not a mocked API server
+
+A Kubernetes client does discovery, then opens long-lived watches with `resourceVersion`
+bookkeeping. Faking that faithfully costs more than running the real thing — and a proof against a
+fake API server stops being evidence that the operator works. `kind` is the real control plane,
+disposable, in Docker.
 
 ## Use it
-
 
 Declare it in your project's `prova.toml`, pinned to a released tag:
 
@@ -16,38 +22,76 @@ Declare it in your project's `prova.toml`, pinned to a released tag:
 kind = { git = "https://github.com/prova-rs/prova-kind", tag = "v1" }
 ```
 
-Then `require` it in a test:
-
-
 ```lua
 local kind = require("kind")
 
-prova.test("does the thing", function(t)
-  t:expect(kind.greet("world")):equals("hello, world")
+-- One cluster per file: creating one costs ~30s, so share it across proofs.
+local cluster = prova.fixture("cluster", Scope.File, function(ctx)
+  return kind.cluster(ctx)                     -- deleted on scope teardown
+end)
+
+prova.test("the operator serves its probes", { requires = { "kind", "kubectl", "docker" } }, function(t)
+  local c = t:use(cluster)
+
+  c:load_image("my-operator:test")             -- else: ImagePullBackOff
+  c:apply(deployment_yaml)
+  c:wait("condition=Available", "deploy/my-operator")
+
+  local url = c:port_forward("deploy/my-operator", 9090)
+  t:expect(http.get(url .. "/healthz").status):equals(200)
 end)
 ```
 
-## What to build
+Or advertise it as a topology `prova up` can stand up:
 
-The generated `init.lua` returns a table whose fields are the API. Two common shapes it can grow into:
+```toml
+[topologies]
+cluster = "kind:cluster"
+```
 
-- **A resource** — an ephemeral container the suite talks to (`prova.containerized`, docker-exec, zero
-  native code); a consumer does `require("kind").container(ctx)`.
-- **A topology** — a whole environment `prova up` can stand up, advertised via `[[plugin.topologies]]`
-  in `prova.toml` and gated on the tools it needs.
+## API
 
-`init.lua` carries commented starting points for both.
+`kind.cluster(ctx, opts?)` → a cluster handle. `opts`: `name`, `image` (node image — pins the K8s
+version), `config` (a kind Cluster config YAML for multi-node / port mappings), `wait`, `timeout`.
+
+| Method | Does |
+|---|---|
+| `:kubectl(argv, opts?)` | run kubectl against this cluster; returns stdout, raises with stderr |
+| `:try_kubectl(argv, opts?)` | same, but returns the raw `ShellResult` — for when non-zero is the expected answer |
+| `:load_image(ref)` | `kind load docker-image` — makes a host-built image resolvable on the nodes |
+| `:apply(yaml)` / `:apply_file(path)` | `kubectl apply` (multi-document YAML accepted) |
+| `:wait(condition, target, opts?)` | `kubectl wait` — readiness, never a sleep |
+| `:port_forward(target, port, opts?)` | tunnel to a free host port; returns the base URL once it answers |
+| `:logs(target, opts?)` | pod logs; never raises (diagnostics must not mask the failure being diagnosed) |
+
+Also `kind.exists(name)` and `kind.clusters()`.
+
+Fields: `name`, `kubeconfig`, `context`, `dir`.
+
+### Two guarantees worth knowing
+
+- **The kubeconfig and context are always pinned.** Every `:kubectl` call passes `--kubeconfig` and
+  `--context` explicitly, so a proof can never retarget the developer's real cluster through an
+  ambient `KUBECONFIG` or current-context.
+- **Teardown is registered before creation.** A `kind create` that dies part-way still gets its
+  partial cluster deleted.
+
+## Requirements
+
+Gated on `kind`, `kubectl`, and a Docker daemon — where any is missing, `prova up` and every test
+using the topology skip cleanly rather than failing inside the factory. `helm` is not required.
 
 ## Develop
 
 ```bash
-prova                        # run the self-test in proofs/ (hermetic by default)
-prova plugin lint init.lua   # check the plugin conforms to the namespacing grammar
+prova                        # self-test: hermetic tier always, live tier where kind+docker exist
+prova plugin lint init.lua
 ```
 
+The self-test has two tiers: **hermetic** (the surface exists and is shaped right — the bar this
+plugin must clear on any machine) and **live** (a real cluster is created, driven, torn down).
 
 The **Test** workflow runs the self-test on every push; the **Release** workflow (dispatched
 manually) tags the next version so consumers can pin `prova-rs/prova-kind@vX.Y.Z`.
 
 MIT licensed.
-
