@@ -112,6 +112,13 @@ function kind.cluster(ctx, opts)
 
   --- Make a locally-built image available to the cluster's nodes. Without this, a Pod referencing
   --- a local tag fails ImagePullBackOff — the single most common kind mistake.
+  ---
+  --- Returning only when the image is *visible to the kubelet* is part of the contract. `kind load`
+  --- exits once containerd has imported the archive, but the node's CRI image service lists it only
+  --- after its own store syncs — a window a proof (or an immediate `apply`) can lose. It was lost
+  --- once, in CI: `kind load` green, `crictl images` still without the ref milliseconds later, and
+  --- the same commit passed on rerun. So poll every node until the CRI answers with the ref — the
+  --- promise this method exists to make is precisely that ImagePullBackOff cannot happen.
   --- @param ref string  an image ref that exists in the host's Docker daemon
   function cluster:load_image(ref)
     local res = shell.run(
@@ -119,6 +126,21 @@ function kind.cluster(ctx, opts)
       { timeout = "300s" }
     )
     assert(res:ok(), "kind load docker-image " .. ref .. " failed:\n" .. (res.stderr or ""))
+
+    local nodes = shell.run({ "kind", "get", "nodes", "--name", self.name })
+    assert(nodes:ok(), "kind get nodes --name " .. self.name .. " failed:\n" .. (nodes.stderr or ""))
+    for node in nodes.stdout:gmatch("[^\r\n]+") do
+      prova.retry(function()
+        -- Ask the CRI itself (crictl), not containerd — the kubelet pulls through the CRI, so this
+        -- is the store that decides between Running and ImagePullBackOff. A bare `name:tag` ref
+        -- appears qualified (`docker.io/library/name:tag`), so a plain substring find matches both.
+        local images = shell.run({ "docker", "exec", node, "crictl", "images", "-o", "json" })
+        return images:ok() and images.stdout:find(ref, 1, true) ~= nil
+      end, {
+        timeout = "30s",
+        message = "image " .. ref .. " loaded but never became visible to the CRI on node " .. node,
+      })
+    end
     return self
   end
 
