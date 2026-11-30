@@ -11,6 +11,7 @@
 --   local c = kind.cluster(ctx)                     -- create; deleted on scope teardown
 --   c:load_image("my-operator:test")                -- make a locally-built image visible to nodes
 --   c:apply(manifest_yaml)                          -- kubectl apply -f -
+--   c:helm({ "install", "rel", "./chart", "--wait" }) -- helm, kubeconfig + context pinned
 --   c:wait("condition=Available", "deploy/op")      -- readiness, never a sleep
 --   local url = c:port_forward("deploy/op", 9090)   -- "http://127.0.0.1:<free port>"
 --   http.get(url .. "/healthz")
@@ -39,6 +40,15 @@ end
 -- production cluster is the one failure mode this plugin must make impossible.
 local function kubectl_argv(cluster, argv)
   local cmd = { "kubectl", "--kubeconfig", cluster.kubeconfig, "--context", cluster.context }
+  for _, a in ipairs(argv) do
+    cmd[#cmd + 1] = tostring(a)
+  end
+  return cmd
+end
+
+-- `helm` pinned the same way. Helm spells the context flag `--kube-context`.
+local function helm_argv(cluster, argv)
+  local cmd = { "helm", "--kubeconfig", cluster.kubeconfig, "--kube-context", cluster.context }
   for _, a in ipairs(argv) do
     cmd[#cmd + 1] = tostring(a)
   end
@@ -108,6 +118,24 @@ function kind.cluster(ctx, opts)
   --- @return prova.ShellResult
   function cluster:try_kubectl(argv, run_opts)
     return shell.run(kubectl_argv(self, argv), run_opts or {})
+  end
+
+  --- Run `helm` against THIS cluster (kubeconfig + context pinned). Returns stdout; raises on a
+  --- non-zero exit carrying stderr. Needs `helm` on PATH: gate the proof with
+  --- `requires = { "helm" }` alongside the cluster's own requirements.
+  --- @param argv string[]  e.g. { "install", "my-release", "./chart", "--wait" }
+  --- @return string stdout
+  function cluster:helm(argv, run_opts)
+    local res = shell.run(helm_argv(self, argv), run_opts or {})
+    assert(res:ok(), "helm " .. table.concat(argv, " ") .. " failed:\n" .. (res.stderr or ""))
+    return res.stdout
+  end
+
+  --- Like `:helm`, but hands back the raw result instead of raising.
+  --- @param argv string[]
+  --- @return prova.ShellResult
+  function cluster:try_helm(argv, run_opts)
+    return shell.run(helm_argv(self, argv), run_opts or {})
   end
 
   --- Make a locally-built image available to the cluster's nodes. Without this, a Pod referencing

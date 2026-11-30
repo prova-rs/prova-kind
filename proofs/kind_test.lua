@@ -159,3 +159,39 @@ prova.test("load_image makes a host-built image resolvable on the nodes", LIVE, 
   })
   t:expect(out.stdout):contains("prova-kind-load-probe")
 end)
+
+-- `:helm` pins the cluster's kubeconfig and context the same way `:kubectl` does, so "the chart
+-- installs and uninstalls cleanly against a real API server" is a few lines. The chart is a single
+-- ConfigMap written here: no registry, no image pull, nothing but the API server under test.
+local HELM = { requires = { "kind", "kubectl", "docker", "helm" }, timeout = "600s" }
+
+prova.test("helm installs and uninstalls a chart against this cluster", HELM, function(t)
+  local c = t:use(cluster)
+  local chart = t:tempdir() .. "/probe"
+  fs.mkdir(chart .. "/templates")
+  fs.write(chart .. "/Chart.yaml", "apiVersion: v2\nname: probe\nversion: 0.1.0\n")
+  fs.write(chart .. "/templates/cm.yaml", [[
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-probe
+data:
+  greeting: {{ .Values.greeting | default "hello" | quote }}
+]])
+
+  c:helm({ "install", "helm-probe", chart, "--set", "greeting=from-helm", "--wait" })
+  t:expect(c:helm({ "list", "-q" })):contains("helm-probe")
+  t:expect(c:kubectl({ "get", "configmap", "helm-probe-probe", "-o", "jsonpath={.data.greeting}" }))
+    :equals("from-helm")
+
+  c:helm({ "uninstall", "helm-probe", "--wait" })
+  local gone = c:try_kubectl({ "get", "configmap", "helm-probe-probe" })
+  t:expect(gone:ok(), "the release's objects are removed on uninstall"):equals(false)
+end)
+
+prova.test("try_helm reports failure instead of raising", HELM, function(t)
+  local c = t:use(cluster)
+  local res = c:try_helm({ "status", "no-such-release" })
+  t:expect(res:ok()):equals(false)
+  t:expect(res.stderr):contains("not found")
+end)
