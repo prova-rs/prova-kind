@@ -58,6 +58,8 @@ version), `config` (a kind Cluster config YAML for multi-node / port mappings), 
 |---|---|
 | `:kubectl(argv, opts?)` | run kubectl against this cluster; returns stdout, raises with stderr |
 | `:try_kubectl(argv, opts?)` | same, but returns the raw `ShellResult` — for when non-zero is the expected answer |
+| `:helm(argv, opts?)` | run helm against this cluster (`--kubeconfig` + `--kube-context` pinned); returns stdout, raises with stderr. Gate with `requires = { "helm" }` |
+| `:try_helm(argv, opts?)` | same, but returns the raw `ShellResult` |
 | `:load_image(ref)` | `kind load docker-image` — makes a host-built image resolvable on the nodes |
 | `:apply(yaml)` / `:apply_file(path)` | `kubectl apply` (multi-document YAML accepted) |
 | `:wait(condition, target, opts?)` | `kubectl wait` — readiness, never a sleep |
@@ -70,7 +72,7 @@ Fields: `name`, `kubeconfig`, `context`, `dir`.
 
 ### Two guarantees worth knowing
 
-- **The kubeconfig and context are always pinned.** Every `:kubectl` call passes `--kubeconfig` and
+- **The kubeconfig and context are always pinned.** Every `:kubectl` and `:helm` call passes `--kubeconfig` and
   `--context` explicitly, so a proof can never retarget the developer's real cluster through an
   ambient `KUBECONFIG` or current-context.
 - **Teardown is registered before creation.** A `kind create` that dies part-way still gets its

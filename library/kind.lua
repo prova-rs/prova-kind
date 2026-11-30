@@ -25,6 +25,19 @@ function KindCluster:kubectl(argv, run_opts) end
 ---@return prova.ShellResult
 function KindCluster:try_kubectl(argv, run_opts) end
 
+--- Run `helm` against THIS cluster (`--kubeconfig` + `--kube-context` pinned). Raises on a non-zero
+--- exit, carrying stderr. Needs `helm` on PATH; gate the proof with `requires = { "helm" }`.
+---@param argv string[]
+---@param run_opts prova.ShellOpts?
+---@return string stdout
+function KindCluster:helm(argv, run_opts) end
+
+--- Like `:helm` but returns the raw result instead of raising.
+---@param argv string[]
+---@param run_opts prova.ShellOpts?
+---@return prova.ShellResult
+function KindCluster:try_helm(argv, run_opts) end
+
 --- Make a locally-built image available to the cluster's nodes (`kind load docker-image`).
 --- Without this, a Pod referencing a local tag fails ImagePullBackOff.
 ---@param ref string
