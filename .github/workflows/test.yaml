@@ -15,7 +15,7 @@ jobs:
       # self-test is hermetic; tests you add that provision a real resource gate on `requires` and
       # skip cleanly here unless you also stand that resource up (Docker is available on the runner).
       - name: Run the plugin's self-test
-        uses: prova-rs/run-action@v1
+        uses: prova-rs/run-action@fix-1-checksum-and-pins  # TRIAL: run-action#2 branch
 
       # prova is now on PATH — check the plugin conforms to the namespacing grammar.
       - name: Lint the plugin
