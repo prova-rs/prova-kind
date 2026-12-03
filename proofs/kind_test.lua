@@ -14,27 +14,37 @@
 
 local kind = require("kind")
 
+-- Each proof names the claims in docs/design/contract.md it proves with `covers`, so `prova attest`
+-- can check that every claim was proven and `prova specs backfill` that every proof is backed.
+local C = "docs/design/contract.md#"
+local function live(...)
+  return { requires = { "kind", "kubectl", "docker" }, timeout = "600s", covers = { ... } }
+end
+local function with_helm(...)
+  return { requires = { "kind", "kubectl", "docker", "helm" }, timeout = "600s", covers = { ... } }
+end
+
 --------------------------------------------------------------------------------------------------
 -- Hermetic — the contract, with nothing running
 --------------------------------------------------------------------------------------------------
 
-prova.test("exports the topology factory a consumer requires", function(t)
+prova.test("exports the topology factory a consumer requires", { covers = { C .. "namespace" } }, function(t)
   t:expect(type(kind.cluster)):equals("function")
   t:expect(type(kind.exists)):equals("function")
   t:expect(type(kind.clusters)):equals("function")
 end)
 
-prova.test("greet is gone — the skeleton API is not part of the contract", function(t)
+prova.test("greet is gone — the skeleton API is not part of the contract", { covers = { C .. "namespace" } }, function(t)
   t:expect(kind.greet):is_nil()
 end)
 
-prova.test("exists() is false for a name no cluster could have", function(t)
+prova.test("exists() is false for a name no cluster could have", { covers = { C .. "exists" } }, function(t)
   -- Also the hermetic proof that `exists` tolerates `kind` being absent: with no kind on PATH the
   -- shell.run fails and the answer is a plain false, never a raise.
   t:expect(kind.exists("prova-kind-no-such-cluster-9d4f1a")):is_falsy()
 end)
 
-prova.test("clusters() returns a list, never nil", function(t)
+prova.test("clusters() returns a list, never nil", { covers = { C .. "clusters" } }, function(t)
   local names = kind.clusters()
   t:expect(type(names)):equals("table")
   -- kind prints "No kind clusters found." to stdout when empty; that must not surface as a name.
@@ -47,7 +57,6 @@ end)
 -- Live — a real control plane
 --------------------------------------------------------------------------------------------------
 
-local LIVE = { requires = { "kind", "kubectl", "docker" }, timeout = "600s" }
 
 -- One cluster for the whole file. `Scope.File` ties its teardown to the file, so the delete happens
 -- once, after the last proof below.
@@ -55,7 +64,7 @@ local cluster = prova.fixture("cluster", Scope.File, function(ctx)
   return kind.cluster(ctx)
 end)
 
-prova.test("creates a cluster whose API server answers", LIVE, function(t)
+prova.test("creates a cluster whose API server answers", live(C .. "creates-a-cluster", C .. "cluster-names"), function(t)
   local c = t:use(cluster)
 
   t:expect(c.name):contains("prova-kind")
@@ -67,21 +76,41 @@ prova.test("creates a cluster whose API server answers", LIVE, function(t)
   t:expect(out):contains("serverVersion")
 end)
 
-prova.test("the new cluster reports itself to `kind get clusters`", LIVE, function(t)
+prova.test("the new cluster reports itself to `kind get clusters`", live(C .. "exists", C .. "clusters"), function(t)
   local c = t:use(cluster)
   t:expect(kind.exists(c.name)):is_true()
   t:expect(kind.clusters()):contains(c.name)
 end)
 
-prova.test("kubeconfig is pinned — never the ambient context", LIVE, function(t)
+prova.test("kubeconfig is pinned — never the ambient context", live(C .. "pinned-context"), function(t)
   local c = t:use(cluster)
+  -- An ambient KUBECONFIG pointing at a file that doesn't exist: a call that used it would fail.
+  -- Every call below still reaches this cluster, so none of them read the ambient config.
+  local ambient = t:tempdir() .. "/ambient-kubeconfig"
+  fs.write(ambient, "apiVersion: v1\nkind: Config\ncurrent-context: elsewhere\ncontexts: []\nclusters: []\nusers: []\n")
+  local res = c:try_kubectl({ "get", "ns", "default", "-o", "name" }, { env = { KUBECONFIG = ambient } })
+  t:expect(res:ok(), "kubectl reached this cluster despite an ambient KUBECONFIG"):is_true()
+  t:expect(res.stdout):contains("namespace/default")
+
+  -- A decoy made current inside the cluster's own kubeconfig, pointing at a dead server. A call that
+  -- followed current-context would fail; a call that names the context still reaches the cluster.
+  -- `kubectl config` edits the file named by --kubeconfig, which is the cluster's own.
+  c:kubectl({ "config", "set-cluster", "decoy", "--server=https://127.0.0.1:1" })
+  c:kubectl({ "config", "set-context", "decoy", "--cluster=decoy", "--user=decoy" })
+  c:kubectl({ "config", "use-context", "decoy" })
+  t:defer(function()
+    shell.run({ "kubectl", "--kubeconfig", c.kubeconfig, "config", "use-context", c.context })
+  end)
+  t:expect(c:kubectl({ "get", "ns", "default", "-o", "name" }), "the pinned context wins over current-context")
+    :contains("namespace/default")
+  shell.run({ "kubectl", "--kubeconfig", c.kubeconfig, "config", "use-context", c.context })
   -- current-context inside OUR kubeconfig is this cluster and nothing else. This is the guard
   -- against a proof retargeting a developer's real cluster.
   local ctxs = c:kubectl({ "config", "current-context" })
-  t:expect(ctxs:gsub("%s", "")):equals(c.context)
+  t:expect((ctxs:gsub("%s", ""))):equals(c.context)
 end)
 
-prova.test("applies a manifest and waits on a real condition", LIVE, function(t)
+prova.test("applies a manifest and waits on a real condition", live(C .. "apply-and-wait", C .. "kubectl"), function(t)
   local c = t:use(cluster)
 
   -- A Deployment is the smallest thing that exercises apply + wait + logs together. `pause` is the
@@ -107,24 +136,30 @@ spec:
 
   c:wait("condition=Available", "deploy/prova-probe", { timeout = "180s" })
 
+  -- A target with a selector is split into kubectl's argv.
+  c:wait("condition=Ready", "pod -l app=prova-probe", { timeout = "180s" })
+
   local pods = c:kubectl({ "get", "pods", "-l", "app=prova-probe", "-o", "name" })
   t:expect(pods):contains("pod/prova-probe")
 end)
 
-prova.test("try_kubectl reports failure instead of raising", LIVE, function(t)
+prova.test("try_kubectl reports failure instead of raising; kubectl raises with stderr", live(C .. "try-kubectl", C .. "kubectl"), function(t)
   local c = t:use(cluster)
+  local ok, err = pcall(function() return c:kubectl({ "get", "deploy/definitely-not-here" }) end)
+  t:expect(ok, "kubectl raises on a failed call"):is_false()
+  t:expect(tostring(err), "the error carries kubectl's stderr"):contains("not found")
   local res = c:try_kubectl({ "get", "deploy/definitely-not-here" })
   t:expect(res:ok()):is_falsy()
   t:expect(res.stderr):contains("not found")
 end)
 
-prova.test("logs() never raises, even for a target that does not exist", LIVE, function(t)
+prova.test("logs() never raises, even for a target that does not exist", live(C .. "logs-never-raise"), function(t)
   local c = t:use(cluster)
   -- Diagnostics must not mask the failure being diagnosed.
   t:expect(c:logs("deploy/definitely-not-here")):equals("")
 end)
 
-prova.test("port_forward tunnels to a workload and real HTTP comes back", LIVE, function(t)
+prova.test("port_forward tunnels to a workload and real HTTP comes back", live(C .. "port-forward"), function(t)
   local c = t:use(cluster)
 
   -- CoreDNS is in every kind cluster and serves Prometheus metrics on 9153 over plain HTTP, so this
@@ -138,7 +173,7 @@ prova.test("port_forward tunnels to a workload and real HTTP comes back", LIVE, 
   t:expect(res.body):contains("coredns_")
 end)
 
-prova.test("load_image makes a host-built image resolvable on the nodes", LIVE, function(t)
+prova.test("load_image makes a host-built image resolvable on the nodes", live(C .. "load-image"), function(t)
   local c = t:use(cluster)
 
   -- Build a tiny image from scratch so this needs no registry: FROM the pause image kind already
@@ -163,9 +198,8 @@ end)
 -- `:helm` pins the cluster's kubeconfig and context the same way `:kubectl` does, so "the chart
 -- installs and uninstalls cleanly against a real API server" is a few lines. The chart is a single
 -- ConfigMap written here: no registry, no image pull, nothing but the API server under test.
-local HELM = { requires = { "kind", "kubectl", "docker", "helm" }, timeout = "600s" }
 
-prova.test("helm installs and uninstalls a chart against this cluster", HELM, function(t)
+prova.test("helm installs and uninstalls a chart against this cluster", with_helm(C .. "helm", C .. "pinned-context"), function(t)
   local c = t:use(cluster)
   local chart = t:tempdir() .. "/probe"
   fs.mkdir(chart .. "/templates")
@@ -189,9 +223,75 @@ data:
   t:expect(gone:ok(), "the release's objects are removed on uninstall"):equals(false)
 end)
 
-prova.test("try_helm reports failure instead of raising", HELM, function(t)
+prova.test("try_helm reports failure instead of raising", with_helm(C .. "helm"), function(t)
   local c = t:use(cluster)
   local res = c:try_helm({ "status", "no-such-release" })
   t:expect(res:ok()):equals(false)
   t:expect(res.stderr):contains("not found")
+end)
+
+--------------------------------------------------------------------------------------------------
+-- Teardown — with a context we can run by hand
+--------------------------------------------------------------------------------------------------
+
+-- A stand-in for a fixture context: it records what the package defers, so the proof can run the
+-- teardown itself and then look at the machine. A real scope ending does exactly this.
+local function recording_ctx()
+  local deferred = {}
+  return {
+    deferred = deferred,
+    defer = function(_, fn) deferred[#deferred + 1] = fn end,
+    manage = function(_, x) return x end,
+  }, function()
+    for i = #deferred, 1, -1 do deferred[i]() end
+  end
+end
+
+prova.test("opts.name names the cluster, and teardown deletes it", live(C .. "cluster-names", C .. "teardown"), function(t)
+  local name = "prova-kind-named-" .. tostring(os.time())
+  local ctx, run_teardown = recording_ctx()
+  -- If this proof fails before its own teardown runs, still clean up the cluster it made.
+  t:defer(function() shell.run({ "kind", "delete", "cluster", "--name", name }) end)
+
+  local c = kind.cluster(ctx, { name = name })
+  t:expect(c.name):equals(name)
+  t:expect(c.context):equals("kind-" .. name)
+  t:expect(kind.exists(name), "the named cluster exists while its scope is open"):is_true()
+
+  run_teardown()
+  t:expect(kind.exists(name), "teardown deleted the cluster"):is_false()
+end)
+
+prova.test("a create that fails part-way still has its teardown registered", live(C .. "teardown"), function(t)
+  local name = "prova-kind-doomed-" .. tostring(os.time())
+  local ctx, run_teardown = recording_ctx()
+  t:defer(function() shell.run({ "kind", "delete", "cluster", "--name", name }) end)
+
+  -- A config file that isn't a kind config: `kind create` refuses it.
+  local config = t:tempdir() .. "/not-a-kind-config.yaml"
+  fs.write(config, "this: is not a kind Cluster\n")
+  local ok = pcall(kind.cluster, ctx, { name = name, config = config })
+  t:expect(ok, "the create failed"):is_false()
+  t:expect(#ctx.deferred, "the deletion was registered before the create ran"):equals(1)
+
+  run_teardown()
+  t:expect(kind.exists(name)):is_false()
+end)
+
+prova.test("teardown deletes through the cluster's own kubeconfig, and a failed delete raises", live(C .. "teardown"), function(t)
+  local name = "prova-kind-locked-" .. tostring(os.time())
+  local ctx, run_teardown = recording_ctx()
+  local c = kind.cluster(ctx, { name = name })
+  local dir = c.kubeconfig:match("^(.*)/[^/]+$")
+  t:defer(function()
+    shell.run({ "chmod", "755", dir })
+    shell.run({ "kind", "delete", "cluster", "--name", name })
+  end)
+
+  -- Make the cluster's own kubeconfig unlockable. A delete through it fails; a delete through the
+  -- user's kubeconfig would succeed, so the raise below also proves which kubeconfig was used.
+  t:expect(shell.run({ "chmod", "555", dir }):ok()):is_true()
+  local ok, err = pcall(run_teardown)
+  t:expect(ok, "a failed delete raises"):is_false()
+  t:expect(tostring(err)):contains("kind delete cluster " .. name .. " failed")
 end)

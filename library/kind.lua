@@ -2,7 +2,7 @@
 --- prova-kind — provision a real Kubernetes cluster (kind) as a topology.
 ---
 --- Editor-only type stub for `require("kind")`: it gives consumers completion and signatures
---- and ships nothing at runtime. Keep it in sync with init.lua's public API as the plugin grows.
+--- and ships nothing at runtime. Keep it in sync with init.lua's public API as the package grows.
 
 ---@class prova.KindCluster
 ---@field name string        # the kind cluster name (also its Docker container name prefix)

@@ -3,7 +3,7 @@
 -- A cluster is where you black-box test what only a control plane can host: an operator's
 -- reconcile loop, a CRD's admission path, a Helm chart's probes as the kubelet actually reads
 -- them. This drives the `kind` / `kubectl` CLIs through `shell.run` — the same shape as the
--- docker-exec plugins, just a different CLI — and is gated by `requires = { "kind", "docker" }`
+-- docker-exec packages, just a different CLI — and is gated by `requires = { "kind", "docker" }`
 -- in the advertisement (prova.toml), so a machine without them skips cleanly rather than failing
 -- deep inside a factory.
 --
@@ -37,7 +37,7 @@ end
 
 -- `kubectl` with this cluster's kubeconfig AND context pinned. Never relies on the ambient
 -- KUBECONFIG or the user's current-context: a proof that silently retargets the developer's
--- production cluster is the one failure mode this plugin must make impossible.
+-- production cluster is the one failure mode this package must make impossible.
 local function kubectl_argv(cluster, argv)
   local cmd = { "kubectl", "--kubeconfig", cluster.kubeconfig, "--context", cluster.context }
   for _, a in ipairs(argv) do
@@ -82,9 +82,16 @@ function kind.cluster(ctx, opts)
 
   -- Teardown first: a create that dies half-way still leaves nodes behind, and `kind delete` is
   -- idempotent, so registering early is free and always correct.
+  --
+  -- The delete names this cluster's own kubeconfig. Without it, kind also edits the user's
+  -- ~/.kube/config and takes its lock, so two teardowns at once can contend for that lock and one of
+  -- them fail. A failed delete raises, so a leaked cluster is reported instead of left behind.
   ctx:defer(function()
-    shell.run({ "kind", "delete", "cluster", "--name", name })
-    fs.remove_all(dir)
+    local res = shell.run({ "kind", "delete", "cluster", "--name", name, "--kubeconfig", kubeconfig })
+    -- The temp dir is best-effort: failing to remove it must not hide a failed delete.
+    pcall(fs.remove_all, dir)
+    assert(res:ok(), "kind delete cluster " .. name .. " failed; the cluster may be left behind:\n"
+      .. (res.stderr or ""))
   end)
 
   local create = { "kind", "create", "cluster", "--name", name, "--kubeconfig", kubeconfig }

@@ -1,6 +1,6 @@
 # prova-kind
 
-A plugin for [Prova](https://github.com/prova-rs/prova) — provision a real Kubernetes cluster
+A package for [Prova](https://github.com/prova-rs/prova) — provision a real Kubernetes cluster
 ([kind](https://kind.sigs.k8s.io): Kubernetes-IN-Docker) as a topology.
 
 A cluster is where you black-box test what only a control plane can host: an operator's reconcile
@@ -15,11 +15,11 @@ disposable, in Docker.
 
 ## Use it
 
-Declare it in your project's `prova.toml`, pinned to a released tag:
+Declare it in your project's `prova.toml` (prova 0.30 or later), pinned to a released tag:
 
 ```toml
-[plugins]
-kind = { git = "https://github.com/prova-rs/prova-kind", tag = "v1" }
+[dependencies]
+kind = "prova-rs/prova-kind@v1"
 ```
 
 ```lua
@@ -46,7 +46,7 @@ Or advertise it as a topology `prova up` can stand up:
 
 ```toml
 [topologies]
-cluster = "kind:cluster"
+cluster = { package = "kind", topology = "cluster" }
 ```
 
 ## API
@@ -76,22 +76,35 @@ Fields: `name`, `kubeconfig`, `context`, `dir`.
   `--context` explicitly, so a proof can never retarget the developer's real cluster through an
   ambient `KUBECONFIG` or current-context.
 - **Teardown is registered before creation.** A `kind create` that dies part-way still gets its
-  partial cluster deleted.
+  partial cluster deleted. The delete uses the cluster's own kubeconfig, never yours, and a delete
+  that fails raises an error instead of leaving the cluster behind silently.
 
 ## Requirements
 
 Gated on `kind`, `kubectl`, and a Docker daemon — where any is missing, `prova up` and every test
 using the topology skip cleanly rather than failing inside the factory. `helm` is not required.
 
+## Design
+
+The package's contract lives in [`docs/design/contract.md`](docs/design/contract.md), declared as
+Prova's spec source in `prova.toml`. Each normative statement there carries a `<!-- claim: id -->`
+anchor, and each proof in `proofs/` names the claims it proves with `covers`. CI fails if a claim
+has no passing proof, or a proof has no claim. GitHub's Ubuntu runners have `kind`, `kubectl`,
+`helm` and Docker, so CI proves every claim against a real cluster.
+
 ## Develop
 
 ```bash
 prova                        # self-test: hermetic tier always, live tier where kind+docker exist
-prova plugin lint init.lua
+prova package lint init.lua  # check the namespacing grammar
+prova attest                 # every claim proven by a proof that passed in the last run
+prova specs backfill         # every proof backed by a claim
 ```
 
 The self-test has two tiers: **hermetic** (the surface exists and is shaped right — the bar this
-plugin must clear on any machine) and **live** (a real cluster is created, driven, torn down).
+package must clear on any machine) and **live** (a real cluster is created, driven, torn down).
+When you change the API, update the contract first, then the proof that covers the claim, then the
+code.
 
 The **Test** workflow runs the self-test on every push; the **Release** workflow (dispatched
 manually) tags the next version so consumers can pin `prova-rs/prova-kind@vX.Y.Z`.

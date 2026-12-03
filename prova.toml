@@ -16,12 +16,19 @@ factory  = "cluster"
 requires = ["kind", "kubectl", "docker"]
 
 # The range of prova versions this package is built against; a consumer is checked against it.
-# Authored and proven against 0.13 — deliberately not claiming compatibility that has not been run.
+# Proven on 0.30.15.
 [requires]
-prova = ">= 0.16"
+prova = ">= 0.30"
 
 # Resolve THIS package from its own directory, so the self-tests can `require("kind")` exactly as
 # a consumer would. A CONSUMER instead pins it by source — a released tag:
 #   kind = { git = "https://github.com/prova-rs/prova-kind", tag = "v1" }
 [dependencies]
 kind = { path = "." }
+
+# The design docs are the spec: each normative sentence in docs/design/ carries a `<!-- claim: id -->`
+# anchor, and each proof names the claims it proves with `covers`. `prova attest` fails on a claim no
+# passing proof covers; `prova specs backfill` fails on a proof no claim backs.
+[[specs.source]]
+type = "directory"
+path = "docs/design"
