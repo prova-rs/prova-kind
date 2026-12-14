@@ -362,22 +362,16 @@ function kind.cluster(ctx, opts)
         out[#out + 1] = head .. "\n(not reached: diagnose's " .. bound .. " bound ran out)"
         return
       end
-      local ok, res = pcall(shell.run, kubectl_argv(self, argv), { timeout = tostring(math.min(60, left)) .. "s" })
-      local body
-      if not ok then
-        body = "(could not run: " .. tostring(res) .. ")"
-      else
-        body = res.stdout or ""
-        if not res:ok() then
-          if body ~= "" and body:sub(-1) ~= "\n" then body = body .. "\n" end
-          body = body .. "(failed: " .. (((res.stderr or "") ~= "" and res.stderr) or "exit " .. tostring(res.code)) .. ")"
-        end
-      end
-      out[#out + 1] = head .. "\n" .. body
+      local ok, res = pcall(function()
+        return shell.run(kubectl_argv(self, argv), { timeout = tostring(math.min(60, left)) .. "s" })
+      end)
+      out[#out + 1] = head .. "\n" .. kind.diagnose_body(ok, res)
     end
     section({ "get", "nodes", "-o", "wide" })
     section({ "get", "pods", "-A", "-o", "wide" })
-    section({ "get", "events", "-A", "--sort-by=.lastTimestamp" })
+    -- creationTimestamp, never lastTimestamp: an event written through the newer events API can
+    -- carry a null lastTimestamp, and sorting on a missing field can fail the whole read.
+    section({ "get", "events", "-A", "--sort-by=.metadata.creationTimestamp" })
     for _, kind_name in ipairs(diag_opts.resources or {}) do
       section({ "get", kind_name, "-A", "-o", "wide" })
     end
@@ -398,6 +392,26 @@ function kind.cluster(ctx, opts)
   end
 
   return cluster
+end
+
+--- One `diagnose` section's body from a `pcall`ed `shell.run`: its stdout, and when it failed, the
+--- failure said after what it read, so a partial read is never lost. Pure, so a row proves it
+--- without a cluster.
+--- @param ok boolean   the pcall's first result
+--- @param res any      the ShellResult, or the error the pcall caught
+--- @return string
+function kind.diagnose_body(ok, res)
+  if not ok then
+    return "(could not run: " .. tostring(res) .. ")"
+  end
+  local body = res.stdout or ""
+  if res:ok() then
+    return body
+  end
+  if body ~= "" and body:sub(-1) ~= "\n" then
+    body = body .. "\n"
+  end
+  return body .. "(failed: " .. (((res.stderr or "") ~= "" and res.stderr) or "exit " .. tostring(res.code)) .. ")"
 end
 
 --- Whether a kind cluster of this name already exists — for attaching to a cluster someone else
