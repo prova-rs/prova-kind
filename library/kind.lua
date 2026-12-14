@@ -94,9 +94,10 @@ function KindCluster:node_exec(node, argv, exec_opts) end
 ---@return prova.ShellResult
 function KindCluster:try_node_exec(node, argv, exec_opts) end
 
---- Nodes, pods, events, each kind in `resources`, and each workload's last and previous logs, as
---- one text, each part headed by the kubectl command that read it. Never raises.
----@param diag_opts? { resources?: string[], workloads?: string[], namespace?: string, tail?: integer }
+--- Nodes, pods, events, each kind in `resources`, and each workload's last and previous logs (every
+--- container, prefixed), as one text, each part headed by the kubectl command that read it. One
+--- bound for the whole call (`timeout`, default "120s"). Never raises.
+---@param diag_opts? { resources?: string[], workloads?: string[], namespace?: string, tail?: integer, timeout?: string }
 ---@return string
 function KindCluster:diagnose(diag_opts) end
 

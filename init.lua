@@ -340,26 +340,40 @@ function kind.cluster(ctx, opts)
 
   --- What a failing proof wants to know about the cluster, as one text: its nodes and pods
   --- (`-o wide`), its events, each kind in `resources` (`kubectl get <kind> -A -o wide`), and for
-  --- each workload in `workloads` its last `tail` log lines and its previous run's. Never raises:
-  --- a section that can't be read says why in its place, so a diagnosis never masks the failure.
+  --- each workload in `workloads` its last `tail` log lines and its previous run's, every container
+  --- of the pod, each line prefixed with the pod and container it came from. The whole call has one
+  --- bound, `timeout` (default "120s"): a section it didn't reach says so. Never raises: a section
+  --- that fails keeps what it read and says why after it, so a diagnosis never masks the failure.
   --- Until your prova has `ctx:on_failure`, pack it into the failure:
   --- `assert(ok, "rollout stuck\n" .. c:diagnose{ workloads = { "statefulset/etcd" } })`.
-  --- @param diag_opts { resources?: string[], workloads?: string[], namespace?: string, tail?: integer }?
+  --- @param diag_opts { resources?: string[], workloads?: string[], namespace?: string, tail?: integer, timeout?: string }?
   --- @return string
   function cluster:diagnose(diag_opts)
     diag_opts = diag_opts or {}
+    local bound = diag_opts.timeout or "120s"
+    local seconds = prova.seconds(bound)
+    assert(seconds, "diagnose: timeout " .. tostring(bound) .. " is not a duration")
+    local deadline = os.time() + seconds
     local out = {}
     local function section(argv)
-      local ok, res = pcall(shell.run, kubectl_argv(self, argv), { timeout = "60s" })
+      local head = "== kubectl " .. table.concat(argv, " ")
+      local left = deadline - os.time()
+      if left <= 0 then
+        out[#out + 1] = head .. "\n(not reached: diagnose's " .. bound .. " bound ran out)"
+        return
+      end
+      local ok, res = pcall(shell.run, kubectl_argv(self, argv), { timeout = tostring(math.min(60, left)) .. "s" })
       local body
       if not ok then
         body = "(could not run: " .. tostring(res) .. ")"
-      elseif res:ok() then
-        body = res.stdout
       else
-        body = "(failed: " .. ((res.stderr ~= "" and res.stderr) or res.stdout or "") .. ")"
+        body = res.stdout or ""
+        if not res:ok() then
+          if body ~= "" and body:sub(-1) ~= "\n" then body = body .. "\n" end
+          body = body .. "(failed: " .. (((res.stderr or "") ~= "" and res.stderr) or "exit " .. tostring(res.code)) .. ")"
+        end
       end
-      out[#out + 1] = "== kubectl " .. table.concat(argv, " ") .. "\n" .. body
+      out[#out + 1] = head .. "\n" .. body
     end
     section({ "get", "nodes", "-o", "wide" })
     section({ "get", "pods", "-A", "-o", "wide" })
@@ -369,7 +383,8 @@ function kind.cluster(ctx, opts)
     end
     local tail = tostring(diag_opts.tail or 100)
     for _, w in ipairs(diag_opts.workloads or {}) do
-      local argv = { "logs", w, "--all-containers", "--tail=" .. tail }
+      -- --ignore-errors: a container with no previous run must not end the read before one that has.
+      local argv = { "logs", w, "--all-containers", "--prefix", "--ignore-errors", "--tail=" .. tail }
       if diag_opts.namespace then
         argv[#argv + 1] = "-n"
         argv[#argv + 1] = diag_opts.namespace
