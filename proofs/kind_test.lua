@@ -38,6 +38,17 @@ prova.test("greet is gone — the skeleton API is not part of the contract", { c
   t:expect(kind.greet):is_nil()
 end)
 
+prova.test("a diagnose section that fails keeps what it read and says why after it", { covers = { C .. "diagnose" } }, function(t)
+  local function result(code, stdout, stderr)
+    return { stdout = stdout, stderr = stderr, code = code, ok = function(r) return r.code == 0 end }
+  end
+  t:expect(kind.diagnose_body(true, result(0, "all good\n", ""))):equals("all good\n")
+  t:expect(kind.diagnose_body(true, result(1, "[pod/a/crash] attempt-2", "error: previous terminated container \"sidecar\" not found\n")))
+    :equals("[pod/a/crash] attempt-2\n(failed: error: previous terminated container \"sidecar\" not found\n)")
+  t:expect(kind.diagnose_body(true, result(2, "", ""))):equals("(failed: exit 2)")
+  t:expect(kind.diagnose_body(false, "kubectl not found")):equals("(could not run: kubectl not found)")
+end)
+
 prova.test("exists() is false for a name no cluster could have", { covers = { C .. "exists" } }, function(t)
   -- Also the hermetic proof that `exists` tolerates `kind` being absent: with no kind on PATH the
   -- shell.run fails and the answer is a plain false, never a raise.
@@ -219,6 +230,9 @@ prova.test("node_exec refuses, by name, a container that isn't one of the cluste
     t:expect(ok, bad):is_false()
     t:expect(tostring(err)):contains(string.format("%q is not one of cluster %s's nodes", bad, c.name))
   end
+  -- Refused before anything ran: the marker is on no node, and not on the host either.
+  t:expect(c:try_node_exec(c:nodes()[1], { "test", "-e", marker }):ok(), "nothing ran on a node"):is_falsy()
+  t:expect(fs.exists(marker), "nothing ran on the host"):equals(false)
 end)
 
 --- The crasher pod with its containers in the given order, under its own name.
@@ -264,7 +278,8 @@ prova.test("diagnose gathers nodes, pods, events, named kinds and workload logs,
   t:expect(text, "the node itself"):contains(c.name .. "-control-plane")
   t:expect(text):contains("== kubectl get pods -A -o wide")
   t:expect(text, "a pod by name"):contains("prova-diag-a")
-  t:expect(text):contains("== kubectl get events -A")
+  t:expect(text, "events read, sorted by when they were made"):contains("== kubectl get events -A --sort-by=.metadata.creationTimestamp\n")
+  t:expect(section_of(text, "get events -A --sort-by=.metadata.creationTimestamp"), "and not failed"):never():contains("(failed:")
   t:expect(text):contains("== kubectl get deployments -A -o wide")
   t:expect(text, "a kind that can't be read says why"):matches("== kubectl get nosuchkinds %-A %-o wide\n%(failed: [^\n]+")
   local L = "logs pod/prova-diag-a --all-containers --prefix --ignore-errors --tail=5"

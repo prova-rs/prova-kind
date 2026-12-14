@@ -68,7 +68,7 @@ version), `config` (a kind Cluster config YAML for multi-node / port mappings), 
 | `:nodes()` | the cluster's node container names, sorted |
 | `:node_exec(node, argv, opts?)` | run `argv` on one of the cluster's nodes (`docker exec`, `stdin` fed); returns stdout, raises with stderr. Refuses any container that isn't one of `:nodes()` |
 | `:try_node_exec(node, argv, opts?)` | same, but returns the raw `ShellResult` (still refuses a non-node) |
-| `:diagnose(opts?)` | one text: nodes and pods `-o wide`, events, each kind in `resources`, and each of `workloads`' last `tail` log lines and previous run's (every container, each line prefixed with its pod and container). One bound for the whole call (`timeout`, default `"120s"`). Never raises. Pack it into a failure: `assert(ok, "stuck\n" .. c:diagnose{ workloads = { "statefulset/etcd" } })` |
+| `:diagnose(opts?)` | one text: nodes and pods `-o wide`, events, each kind in `resources`, and each of `workloads`' last `tail` log lines and previous run's (every container, each line prefixed with its pod and container). One bound for the whole call (`timeout`, default `"120s"`); `namespace` scopes only the logs. Never raises. Pack it into a failure: `assert(ok, "stuck\n" .. c:diagnose{ workloads = { "statefulset/etcd" } })` |
 
 Also `kind.exists(name)` and `kind.clusters()`.
 

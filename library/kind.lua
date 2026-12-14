@@ -96,7 +96,7 @@ function KindCluster:try_node_exec(node, argv, exec_opts) end
 
 --- Nodes, pods, events, each kind in `resources`, and each workload's last and previous logs (every
 --- container, prefixed), as one text, each part headed by the kubectl command that read it. One
---- bound for the whole call (`timeout`, default "120s"). Never raises.
+--- bound for the whole call (`timeout`, default "120s"); `namespace` scopes only the logs. Never raises.
 ---@param diag_opts? { resources?: string[], workloads?: string[], namespace?: string, tail?: integer, timeout?: string }
 ---@return string
 function KindCluster:diagnose(diag_opts) end
@@ -108,6 +108,13 @@ local kind = {}
 ---@param opts { name?: string, image?: string, config?: string, timeout?: string, wait?: string }?
 ---@return prova.KindCluster
 function kind.cluster(ctx, opts) end
+
+--- One `diagnose` section's body from a `pcall`ed `shell.run`: its stdout, and when it failed,
+--- the failure after it.
+---@param ok boolean
+---@param res prova.ShellResult|string
+---@return string
+function kind.diagnose_body(ok, res) end
 
 --- Whether a kind cluster of this name already exists.
 ---@param name string
