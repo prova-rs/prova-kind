@@ -159,6 +159,84 @@ prova.test("logs() never raises, even for a target that does not exist", live(C 
   t:expect(c:logs("deploy/definitely-not-here")):equals("")
 end)
 
+-- A pod whose `crash` container counts its runs in an emptyDir (which outlives a container
+-- restart) and exits, so `--previous` has a run to read, beside a `sidecar` that only says hello.
+local CRASHER = [[
+apiVersion: v1
+kind: Pod
+metadata:
+  name: prova-crasher
+  labels: { app: prova-crasher }
+spec:
+  volumes: [ { name: d, emptyDir: {} } ]
+  containers:
+    - name: crash
+      image: busybox:1.36
+      command: ["sh", "-c", "n=$(cat /d/n 2>/dev/null || echo 0); n=$((n+1)); echo $n > /d/n; echo attempt-$n; sleep 2; exit 1"]
+      volumeMounts: [ { name: d, mountPath: /d } ]
+    - name: sidecar
+      image: busybox:1.36
+      command: ["sh", "-c", "echo sidecar-says-hello; sleep 3600"]
+]]
+
+prova.test("logs reads a crashed container's previous run, and one container by name", live(C .. "logs-previous-and-container"), function(t)
+  local c = t:use(cluster)
+  c:apply(CRASHER)
+  prova.retry(function()
+    local n = c:try_kubectl({ "get", "pod", "prova-crasher", "-o",
+      "jsonpath={.status.containerStatuses[?(@.name=='crash')].restartCount}" }).stdout
+    return tonumber(n) and tonumber(n) >= 1
+  end, { timeout = "180s", message = "the crash container never restarted" })
+  -- Read while a run is going: then the previous run is exactly one attempt before the current.
+  -- A restart can land between the two reads, so retry until a pair agrees.
+  prova.retry(function()
+    local now = c:logs("pod/prova-crasher", { container = "crash" }):match("attempt%-(%d+)")
+    local before = c:logs("pod/prova-crasher", { container = "crash", previous = true }):match("attempt%-(%d+)")
+    return now ~= nil and before ~= nil and tonumber(before) == tonumber(now) - 1
+  end, { timeout = "90s", message = "previous never read the run before the current one" })
+  t:expect(c:logs("pod/prova-crasher", { container = "sidecar" }), "one container by name")
+    :contains("sidecar-says-hello")
+end)
+
+prova.test("nodes names the cluster's node containers, and node_exec runs on one, stdin fed", live(C .. "nodes", C .. "node-exec"), function(t)
+  local c = t:use(cluster)
+  local nodes = c:nodes()
+  t:expect(nodes):equals({ c.name .. "-control-plane" })
+  t:expect(c:node_exec(nodes[1], { "cat", "/etc/hostname" })):contains(nodes[1])
+  t:expect(c:node_exec(nodes[1], { "sh", "-c", "cat > /tmp/prova-in && cat /tmp/prova-in" }, { stdin = "through stdin" }))
+    :equals("through stdin")
+  local ok, err = pcall(function() return c:node_exec(nodes[1], { "sh", "-c", "echo boom >&2; exit 3" }) end)
+  t:expect(ok, "a failed command raises"):is_false()
+  t:expect(tostring(err), "with its stderr"):contains("boom")
+  t:expect(c:try_node_exec(nodes[1], { "false" }):ok(), "try_ hands back the result"):is_falsy()
+end)
+
+prova.test("node_exec refuses, by name, a container that isn't one of the cluster's nodes", live(C .. "node-exec"), function(t)
+  local c = t:use(cluster)
+  local marker = "/tmp/prova-kind-refused-" .. tostring(os.time())
+  for _, bad in ipairs({ "not-a-node", c.name .. "-worker" }) do
+    local ok, err = pcall(function() return c:try_node_exec(bad, { "touch", marker }) end)
+    t:expect(ok, bad):is_false()
+    t:expect(tostring(err)):contains(string.format("%q is not one of cluster %s's nodes", bad, c.name))
+  end
+end)
+
+prova.test("diagnose gathers nodes, pods, events, named kinds and workload logs, and never raises", live(C .. "diagnose"), function(t)
+  local c = t:use(cluster)
+  c:apply(CRASHER)
+  local text = c:diagnose{ resources = { "deployments", "nosuchkinds" }, workloads = { "pod/prova-crasher", "deploy/not-here" }, tail = 5 }
+  t:expect(text):contains("== kubectl get nodes -o wide")
+  t:expect(text, "the node itself"):contains(c.name .. "-control-plane")
+  t:expect(text):contains("== kubectl get pods -A -o wide")
+  t:expect(text, "a pod by name"):contains("prova-crasher")
+  t:expect(text):contains("== kubectl get events -A")
+  t:expect(text):contains("== kubectl get deployments -A -o wide")
+  t:expect(text, "a kind that can't be read says why"):matches("== kubectl get nosuchkinds %-A %-o wide\n%(failed: [^\n]+")
+  t:expect(text):contains("== kubectl logs pod/prova-crasher --all-containers --tail=5")
+  t:expect(text, "the previous run's too"):contains("== kubectl logs pod/prova-crasher --all-containers --tail=5 --previous")
+  t:expect(text, "a workload that isn't there says so"):matches("== kubectl logs deploy/not%-here[^\n]*\n%(failed:")
+end)
+
 prova.test("port_forward tunnels to a workload and real HTTP comes back", live(C .. "port-forward"), function(t)
   local c = t:use(cluster)
 

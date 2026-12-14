@@ -256,8 +256,10 @@ function kind.cluster(ctx, opts)
 
   --- Pod logs for a target — the first thing you want when readiness fails. Never raises: this is
   --- diagnostic, and a failure to read logs must not mask the failure you are diagnosing.
+  --- `previous` reads the container's last terminated run (`--previous`), where a crash loop's cause
+  --- is; `container` names one container of a multi-container pod (`-c`).
   --- @param target string  e.g. "deploy/my-operator"
-  --- @param log_opts { namespace?: string, tail?: integer }?
+  --- @param log_opts { namespace?: string, tail?: integer, previous?: boolean, container?: string }?
   --- @return string
   function cluster:logs(target, log_opts)
     log_opts = log_opts or {}
@@ -266,7 +268,118 @@ function kind.cluster(ctx, opts)
       argv[#argv + 1] = "-n"
       argv[#argv + 1] = log_opts.namespace
     end
+    if log_opts.container then
+      argv[#argv + 1] = "-c"
+      argv[#argv + 1] = log_opts.container
+    end
+    if log_opts.previous then
+      argv[#argv + 1] = "--previous"
+    end
     return self:try_kubectl(argv).stdout or ""
+  end
+
+  --- The cluster's node containers, by name (`kind get nodes`): what `:node_exec` accepts.
+  --- @return string[]
+  function cluster:nodes()
+    local res = shell.run({ "kind", "get", "nodes", "--name", self.name })
+    assert(res:ok(), "kind get nodes --name " .. self.name .. " failed:\n" .. (res.stderr or ""))
+    local names = {}
+    for line in res.stdout:gmatch("[^\r\n]+") do
+      names[#names + 1] = line
+    end
+    table.sort(names)
+    return names
+  end
+
+  -- `docker exec` into one of THIS cluster's nodes, refusing any other container by name: a
+  -- typo'd node must never land a command in some other container on the host.
+  local function node_exec_argv(c, node, argv, exec_opts)
+    local nodes = c:nodes()
+    local known = false
+    for _, n in ipairs(nodes) do
+      known = known or n == node
+    end
+    assert(known, string.format("node_exec: %q is not one of cluster %s's nodes (%s)", tostring(node),
+      c.name, table.concat(nodes, ", ")))
+    local cmd = { "docker", "exec" }
+    if exec_opts.stdin ~= nil then
+      cmd[#cmd + 1] = "-i"
+    end
+    cmd[#cmd + 1] = node
+    for _, a in ipairs(argv) do
+      cmd[#cmd + 1] = tostring(a)
+    end
+    return cmd
+  end
+
+  --- Run `argv` on one of the cluster's nodes (`docker exec`), for a proof that works on a node's
+  --- filesystem: moving a data directory between nodes with tar, reading a kubelet file. Returns
+  --- stdout; raises on a non-zero exit carrying stderr, and refuses a container that isn't one of
+  --- `:nodes()`. `stdin` feeds the command.
+  --- @param node string
+  --- @param argv string[]
+  --- @param exec_opts { stdin?: string, timeout?: string }?
+  --- @return string stdout
+  function cluster:node_exec(node, argv, exec_opts)
+    local res = self:try_node_exec(node, argv, exec_opts)
+    assert(res:ok(), "node_exec " .. node .. ": " .. table.concat(argv, " ") .. " failed:\n" .. (res.stderr or ""))
+    return res.stdout
+  end
+
+  --- Like `:node_exec`, but hands back the raw result instead of raising on the command's exit. It
+  --- still refuses a container that isn't one of the cluster's nodes.
+  --- @param node string
+  --- @param argv string[]
+  --- @param exec_opts { stdin?: string, timeout?: string }?
+  --- @return prova.ShellResult
+  function cluster:try_node_exec(node, argv, exec_opts)
+    exec_opts = exec_opts or {}
+    return shell.run(node_exec_argv(self, node, argv, exec_opts),
+      { stdin = exec_opts.stdin, timeout = exec_opts.timeout or "120s" })
+  end
+
+  --- What a failing proof wants to know about the cluster, as one text: its nodes and pods
+  --- (`-o wide`), its events, each kind in `resources` (`kubectl get <kind> -A -o wide`), and for
+  --- each workload in `workloads` its last `tail` log lines and its previous run's. Never raises:
+  --- a section that can't be read says why in its place, so a diagnosis never masks the failure.
+  --- Until your prova has `ctx:on_failure`, pack it into the failure:
+  --- `assert(ok, "rollout stuck\n" .. c:diagnose{ workloads = { "statefulset/etcd" } })`.
+  --- @param diag_opts { resources?: string[], workloads?: string[], namespace?: string, tail?: integer }?
+  --- @return string
+  function cluster:diagnose(diag_opts)
+    diag_opts = diag_opts or {}
+    local out = {}
+    local function section(argv)
+      local ok, res = pcall(shell.run, kubectl_argv(self, argv), { timeout = "60s" })
+      local body
+      if not ok then
+        body = "(could not run: " .. tostring(res) .. ")"
+      elseif res:ok() then
+        body = res.stdout
+      else
+        body = "(failed: " .. ((res.stderr ~= "" and res.stderr) or res.stdout or "") .. ")"
+      end
+      out[#out + 1] = "== kubectl " .. table.concat(argv, " ") .. "\n" .. body
+    end
+    section({ "get", "nodes", "-o", "wide" })
+    section({ "get", "pods", "-A", "-o", "wide" })
+    section({ "get", "events", "-A", "--sort-by=.lastTimestamp" })
+    for _, kind_name in ipairs(diag_opts.resources or {}) do
+      section({ "get", kind_name, "-A", "-o", "wide" })
+    end
+    local tail = tostring(diag_opts.tail or 100)
+    for _, w in ipairs(diag_opts.workloads or {}) do
+      local argv = { "logs", w, "--all-containers", "--tail=" .. tail }
+      if diag_opts.namespace then
+        argv[#argv + 1] = "-n"
+        argv[#argv + 1] = diag_opts.namespace
+      end
+      section(argv)
+      local prev = { table.unpack(argv) }
+      prev[#prev + 1] = "--previous"
+      section(prev)
+    end
+    return table.concat(out, "\n")
   end
 
   return cluster

@@ -64,7 +64,11 @@ version), `config` (a kind Cluster config YAML for multi-node / port mappings), 
 | `:apply(yaml)` / `:apply_file(path)` | `kubectl apply` (multi-document YAML accepted) |
 | `:wait(condition, target, opts?)` | `kubectl wait` — readiness, never a sleep |
 | `:port_forward(target, port, opts?)` | tunnel to a free host port; returns the base URL once it answers |
-| `:logs(target, opts?)` | pod logs; never raises (diagnostics must not mask the failure being diagnosed) |
+| `:logs(target, opts?)` | pod logs (`namespace`, `tail`, `previous` for the last terminated run, `container`); never raises (diagnostics must not mask the failure being diagnosed) |
+| `:nodes()` | the cluster's node container names, sorted |
+| `:node_exec(node, argv, opts?)` | run `argv` on one of the cluster's nodes (`docker exec`, `stdin` fed); returns stdout, raises with stderr. Refuses any container that isn't one of `:nodes()` |
+| `:try_node_exec(node, argv, opts?)` | same, but returns the raw `ShellResult` (still refuses a non-node) |
+| `:diagnose(opts?)` | one text: nodes and pods `-o wide`, events, each kind in `resources`, and each of `workloads`' last `tail` log lines and previous run's. Never raises. Pack it into a failure: `assert(ok, "stuck\n" .. c:diagnose{ workloads = { "statefulset/etcd" } })` |
 
 Also `kind.exists(name)` and `kind.clusters()`.
 
