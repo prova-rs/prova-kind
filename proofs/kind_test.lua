@@ -221,20 +221,75 @@ prova.test("node_exec refuses, by name, a container that isn't one of the cluste
   end
 end)
 
+--- The crasher pod with its containers in the given order, under its own name.
+local function crasher(name, sidecar_first)
+  local crash = [[
+    - name: crash
+      image: busybox:1.36
+      command: ["sh", "-c", "n=$(cat /d/n 2>/dev/null || echo 0); n=$((n+1)); echo $n > /d/n; echo attempt-$n; sleep 2; exit 1"]
+      volumeMounts: [ { name: d, mountPath: /d } ]
+]]
+  local sidecar = [[
+    - name: sidecar
+      image: busybox:1.36
+      command: ["sh", "-c", "echo sidecar-says-hello; sleep 3600"]
+]]
+  return "apiVersion: v1\nkind: Pod\nmetadata:\n  name: " .. name .. "\nspec:\n  volumes: [ { name: d, emptyDir: {} } ]\n  containers:\n"
+    .. (sidecar_first and (sidecar .. crash) or (crash .. sidecar))
+end
+
+local function restarted(c, pod)
+  prova.retry(function()
+    local n = c:try_kubectl({ "get", "pod", pod, "-o",
+      "jsonpath={.status.containerStatuses[?(@.name=='crash')].restartCount}" }).stdout
+    return tonumber(n) and tonumber(n) >= 1
+  end, { timeout = "180s", message = pod .. "'s crash container never restarted" })
+end
+
+--- The body of the section `diagnose` headed with exactly `head`.
+local function section_of(text, head)
+  local at = text:find("== kubectl " .. head .. "\n", 1, true)
+  if not at then return nil end
+  local body = text:sub(at + #("== kubectl " .. head .. "\n"))
+  local next_head = body:find("\n== kubectl ", 1, true)
+  return next_head and body:sub(1, next_head - 1) or body
+end
+
 prova.test("diagnose gathers nodes, pods, events, named kinds and workload logs, and never raises", live(C .. "diagnose"), function(t)
   local c = t:use(cluster)
-  c:apply(CRASHER)
-  local text = c:diagnose{ resources = { "deployments", "nosuchkinds" }, workloads = { "pod/prova-crasher", "deploy/not-here" }, tail = 5 }
+  c:apply(crasher("prova-diag-a", false))
+  restarted(c, "prova-diag-a")
+  local text = c:diagnose{ resources = { "deployments", "nosuchkinds" }, workloads = { "pod/prova-diag-a", "deploy/not-here" }, tail = 5 }
   t:expect(text):contains("== kubectl get nodes -o wide")
   t:expect(text, "the node itself"):contains(c.name .. "-control-plane")
   t:expect(text):contains("== kubectl get pods -A -o wide")
-  t:expect(text, "a pod by name"):contains("prova-crasher")
+  t:expect(text, "a pod by name"):contains("prova-diag-a")
   t:expect(text):contains("== kubectl get events -A")
   t:expect(text):contains("== kubectl get deployments -A -o wide")
   t:expect(text, "a kind that can't be read says why"):matches("== kubectl get nosuchkinds %-A %-o wide\n%(failed: [^\n]+")
-  t:expect(text):contains("== kubectl logs pod/prova-crasher --all-containers --tail=5")
-  t:expect(text, "the previous run's too"):contains("== kubectl logs pod/prova-crasher --all-containers --tail=5 --previous")
+  local L = "logs pod/prova-diag-a --all-containers --prefix --ignore-errors --tail=5"
+  t:expect(section_of(text, L), "each line says its pod and container"):contains("[pod/prova-diag-a/sidecar] sidecar-says-hello")
+  t:expect(section_of(text, L .. " --previous"), "the crashed run, beside a sidecar that has none"):contains("[pod/prova-diag-a/crash] attempt-")
   t:expect(text, "a workload that isn't there says so"):matches("== kubectl logs deploy/not%-here[^\n]*\n%(failed:")
+end)
+
+prova.test("diagnose keeps a crashed run's previous logs with the sidecar listed first", live(C .. "diagnose"), function(t)
+  local c = t:use(cluster)
+  c:apply(crasher("prova-diag-b", true))
+  restarted(c, "prova-diag-b")
+  local text = c:diagnose{ workloads = { "pod/prova-diag-b" }, tail = 5 }
+  local prev = section_of(text, "logs pod/prova-diag-b --all-containers --prefix --ignore-errors --tail=5 --previous")
+  t:expect(prev, text):contains("[pod/prova-diag-b/crash] attempt-")
+end)
+
+prova.test("diagnose has one bound for the whole call, and a section it didn't reach says so", live(C .. "diagnose"), function(t)
+  local c = t:use(cluster)
+  local text = c:diagnose{ workloads = { "pod/prova-diag-a" }, timeout = "0s" }
+  t:expect(text):contains("== kubectl get nodes -o wide\n(not reached: diagnose's 0s bound ran out)")
+  t:expect(text, "every section"):never():contains("control-plane")
+  local ok, err = pcall(function() return c:diagnose{ timeout = "soon" } end)
+  t:expect(ok):is_false()
+  t:expect(tostring(err)):contains("diagnose: timeout soon is not a duration")
 end)
 
 prova.test("port_forward tunnels to a workload and real HTTP comes back", live(C .. "port-forward"), function(t)
@@ -361,9 +416,13 @@ prova.test("teardown deletes through the cluster's own kubeconfig, and a failed 
   local ctx, run_teardown = recording_ctx()
   local c = kind.cluster(ctx, { name = name })
   local dir = c.kubeconfig:match("^(.*)/[^/]+$")
+  -- Clean up through the cluster's own kubeconfig, once it is writable again: a delete through the
+  -- user's takes ~/.kube/config's lock and can lose to another teardown, leaving the cluster behind
+  -- with nothing said. A failed cleanup raises, as the package's own teardown does.
   t:defer(function()
     shell.run({ "chmod", "755", dir })
-    shell.run({ "kind", "delete", "cluster", "--name", name })
+    local res = shell.run({ "kind", "delete", "cluster", "--name", name, "--kubeconfig", c.kubeconfig })
+    assert(res:ok(), "cleanup: kind delete cluster " .. name .. " failed; it may be left behind:\n" .. (res.stderr or ""))
   end)
 
   -- Make the cluster's own kubeconfig unlockable. A delete through it fails; a delete through the

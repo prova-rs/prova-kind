@@ -81,10 +81,13 @@ standard output, raising on failure with its standard error; `stdin` feeds the c
 name, a container that isn't one of `cluster:nodes()`, before running anything.
 
 <!-- claim: diagnose -->
-`cluster:diagnose{ resources, workloads, namespace, tail }` returns one text holding the cluster's
-nodes and pods (`-o wide`), its events, each resource kind in `resources`, and for each workload in
-`workloads` its last `tail` log lines (default 100) and its previous run's. Each part is headed by the
-`kubectl` command that read it. It never raises: a part that can't be read says why in its place.
+`cluster:diagnose{ resources, workloads, namespace, tail, timeout }` returns one text holding the
+cluster's nodes and pods (`-o wide`), its events, each resource kind in `resources`, and for each
+workload in `workloads` its last `tail` log lines (default 100) and its previous run's, every container
+of the pod, each line prefixed with its pod and container. A container with no previous run never
+hides one that has. Each part is headed by the `kubectl` command that read it. The whole call has one
+bound, `timeout` (default 120 s), and a part it didn't reach says so. It never raises: a part that
+fails keeps what it read and says why after it.
 
 <!-- claim: helm -->
 `cluster:helm(argv)` runs `helm` against the cluster and returns its standard output, raising on
