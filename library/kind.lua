@@ -68,11 +68,37 @@ function KindCluster:wait(condition, target, wait_opts) end
 ---@return string base_url
 function KindCluster:port_forward(target, remote_port, fwd_opts) end
 
---- Pod logs for a target. Never raises — diagnostic only.
+--- Pod logs for a target. Never raises — diagnostic only. `previous` reads the last terminated
+--- run; `container` names one container.
 ---@param target string
----@param log_opts { namespace?: string, tail?: integer }?
+---@param log_opts? { namespace?: string, tail?: integer, previous?: boolean, container?: string }
 ---@return string
 function KindCluster:logs(target, log_opts) end
+
+--- The cluster's node container names, sorted.
+---@return string[]
+function KindCluster:nodes() end
+
+--- Run `argv` on one of the cluster's nodes (`docker exec`). Returns stdout; raises with stderr.
+--- Refuses any container that isn't one of `:nodes()`.
+---@param node string
+---@param argv string[]
+---@param exec_opts? { stdin?: string, timeout?: string }
+---@return string
+function KindCluster:node_exec(node, argv, exec_opts) end
+
+--- Like `:node_exec`, but returns the raw result instead of raising on the command's exit.
+---@param node string
+---@param argv string[]
+---@param exec_opts? { stdin?: string, timeout?: string }
+---@return prova.ShellResult
+function KindCluster:try_node_exec(node, argv, exec_opts) end
+
+--- Nodes, pods, events, each kind in `resources`, and each workload's last and previous logs, as
+--- one text, each part headed by the kubectl command that read it. Never raises.
+---@param diag_opts? { resources?: string[], workloads?: string[], namespace?: string, tail?: integer }
+---@return string
+function KindCluster:diagnose(diag_opts) end
 
 local kind = {}
 

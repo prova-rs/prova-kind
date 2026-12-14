@@ -66,6 +66,26 @@ only once each node's container runtime lists it, so a Pod that uses the image c
 `cluster:logs(target)` returns the target's logs, and returns an empty string instead of raising
 when it can't read them.
 
+<!-- claim: logs-previous-and-container -->
+`cluster:logs(target, { previous = true })` returns the logs of the container's last terminated run,
+where a crash loop's cause is, and `{ container = name }` reads one container of a multi-container
+pod.
+
+<!-- claim: nodes -->
+`cluster:nodes()` returns the names of the cluster's node containers, sorted.
+
+<!-- claim: node-exec -->
+`cluster:node_exec(node, argv, { stdin })` runs `argv` on one of the cluster's nodes and returns its
+standard output, raising on failure with its standard error; `stdin` feeds the command.
+`cluster:try_node_exec` returns the result without raising on the command's exit. Both refuse, by
+name, a container that isn't one of `cluster:nodes()`, before running anything.
+
+<!-- claim: diagnose -->
+`cluster:diagnose{ resources, workloads, namespace, tail }` returns one text holding the cluster's
+nodes and pods (`-o wide`), its events, each resource kind in `resources`, and for each workload in
+`workloads` its last `tail` log lines (default 100) and its previous run's. Each part is headed by the
+`kubectl` command that read it. It never raises: a part that can't be read says why in its place.
+
 <!-- claim: helm -->
 `cluster:helm(argv)` runs `helm` against the cluster and returns its standard output, raising on
 failure. `cluster:try_helm(argv)` returns the result without raising.
