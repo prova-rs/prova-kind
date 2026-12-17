@@ -90,6 +90,12 @@ hides one that has. Each part is headed by the `kubectl` command that read it. T
 bound, `timeout` (default 120 s), and a part it didn't reach says so. It never raises: a part that
 fails keeps what it read and says why after it (`kind.diagnose_body` formats each section).
 
+<!-- claim: diagnose-on-failure -->
+`kind.cluster(ctx, opts)` registers `ctx:on_failure`: each test that fails in `ctx`'s scope gets
+`cluster:diagnose(opts.diagnose)` attached as `kind-<name>-diagnose.txt`, before teardown deletes the
+cluster. Its bound defaults to 50 s, inside the handler's 60 s budget. `opts.diagnose = false` attaches
+nothing.
+
 <!-- claim: helm -->
 `cluster:helm(argv)` runs `helm` against the cluster and returns its standard output, raising on
 failure. `cluster:try_helm(argv)` returns the result without raising.

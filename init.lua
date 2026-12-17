@@ -60,11 +60,13 @@ end
 --- still has its partial cluster cleaned up.
 ---
 --- @param ctx   the topology/test context (for `:manage` / `:defer`)
---- @param opts  { name?: string, image?: string, config?: string, timeout?: string, wait?: string }
+--- @param opts  { name?: string, image?: string, config?: string, timeout?: string, wait?: string, diagnose?: table|false }
 ---              `image`   — node image, e.g. "kindest/node:v1.32.0" (pins the K8s version)
 ---              `config`  — path to a kind Cluster config YAML (multi-node, extra port mappings)
 ---              `wait`    — how long `kind create` waits for the control plane (default "120s")
 ---              `timeout` — ceiling for the create itself (default "300s")
+---              `diagnose` — what a failing test in `ctx`'s scope gets attached, as `cluster:diagnose`'s
+---                           options (default `{}`: nodes, pods and events); `false` attaches nothing
 --- @return      prova.KindCluster
 function kind.cluster(ctx, opts)
   opts = opts or {}
@@ -344,8 +346,8 @@ function kind.cluster(ctx, opts)
   --- of the pod, each line prefixed with the pod and container it came from. The whole call has one
   --- bound, `timeout` (default "120s"): a section it didn't reach says so. Never raises: a section
   --- that fails keeps what it read and says why after it, so a diagnosis never masks the failure.
-  --- Until your prova has `ctx:on_failure`, pack it into the failure:
-  --- `assert(ok, "rollout stuck\n" .. c:diagnose{ workloads = { "statefulset/etcd" } })`.
+  --- `kind.cluster` already attaches it to each failing test in its scope (`opts.diagnose`); call
+  --- it yourself for a diagnosis mid-test.
   --- @param diag_opts { resources?: string[], workloads?: string[], namespace?: string, tail?: integer, timeout?: string }?
   --- @return string
   function cluster:diagnose(diag_opts)
@@ -389,6 +391,17 @@ function kind.cluster(ctx, opts)
       section(prev)
     end
     return table.concat(out, "\n")
+  end
+
+  -- A failing test in this scope gets the cluster's diagnosis attached, before teardown deletes the
+  -- cluster. The handler's budget is at most 60 s, so the diagnosis is bounded inside it.
+  if opts.diagnose ~= false then
+    local diag = {}
+    for k, v in pairs(opts.diagnose or {}) do diag[k] = v end
+    diag.timeout = diag.timeout or "50s"
+    ctx:on_failure(function(t)
+      t:attach("kind-" .. name .. "-diagnose.txt", cluster:diagnose(diag))
+    end)
   end
 
   return cluster
