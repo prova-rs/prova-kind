@@ -49,6 +49,55 @@ prova.test("a diagnose section that fails keeps what it read and says why after 
   t:expect(kind.diagnose_body(false, "kubectl not found")):equals("(could not run: kubectl not found)")
 end)
 
+-- A child suite on stub `kind` and `kubectl`: a test that fails with a cluster in scope.
+local function failing_child(t, opts_lua)
+  local dir = t:tempdir("child")
+  local bin = dir .. "/bin"
+  fs.mkdir(bin)
+  fs.write(bin .. "/kind", "#!/bin/sh\nexit 0\n")
+  fs.write(bin .. "/kubectl", "#!/bin/sh\necho \"stub kubectl $*\"\n")
+  shell.run({ "chmod", "+x", bin .. "/kind", bin .. "/kubectl" })
+  fs.write(dir .. "/prova.toml", string.format(
+    '[run]\nproofs = ["proofs"]\n\n[dependencies]\nkind = { path = %q }\n', prova.root))
+  fs.mkdir(dir .. "/proofs")
+  fs.write(dir .. "/proofs/c_test.lua", string.format([[
+local kind = require("kind")
+prova.test("fails", {}, function(t)
+  kind.cluster(t, %s)
+  error("boom")
+end)
+]], opts_lua))
+  local path = bin .. ":" .. (os.getenv("PATH") or "")
+  return shell.run({ prova.bin, "--format", "json" }, { cwd = dir, env = { PATH = path }, check = false })
+end
+
+local function attachments(r)
+  local found = {}
+  for line in (r.stdout or ""):gmatch("[^\n]+") do
+    local ok, ev = pcall(json.decode, line)
+    if ok and type(ev) == "table" and ev.type == "attachment" then found[#found + 1] = ev end
+  end
+  return found
+end
+
+prova.test("a failing test in the cluster's scope gets its diagnosis attached", { covers = { C .. "diagnose-on-failure" } }, function(t)
+  local r = failing_child(t, '{ name = "stub", diagnose = { resources = { "deployments" } } }')
+  t:expect(r.code, r.stdout .. (r.stderr or "")):equals(1)
+  local found = attachments(r)
+  t:expect(#found, r.stdout):equals(1)
+  t:expect(found[1].name):equals("kind-stub-diagnose.txt")
+  local text = fs.read(found[1].file)
+  t:expect(text):contains("== kubectl get nodes -o wide")
+  t:expect(text, "its options reach diagnose"):contains("== kubectl get deployments -A -o wide")
+  t:expect(text, "through the stub, pinned to this cluster"):contains("stub kubectl --kubeconfig")
+end)
+
+prova.test("diagnose = false attaches nothing", { covers = { C .. "diagnose-on-failure" } }, function(t)
+  local r = failing_child(t, '{ name = "stub", diagnose = false }')
+  t:expect(r.code, r.stdout .. (r.stderr or "")):equals(1)
+  t:expect(#attachments(r), r.stdout):equals(0)
+end)
+
 prova.test("exists() is false for a name no cluster could have", { covers = { C .. "exists" } }, function(t)
   -- Also the hermetic proof that `exists` tolerates `kind` being absent: with no kind on PATH the
   -- shell.run fails and the answer is a plain false, never a raise.
@@ -390,6 +439,8 @@ local function recording_ctx()
     deferred = deferred,
     defer = function(_, fn) deferred[#deferred + 1] = fn end,
     manage = function(_, x) return x end,
+    -- No test fails in this stand-in's scope, so a failure handler is kept and never called.
+    on_failure = function() end,
   }, function()
     for i = #deferred, 1, -1 do deferred[i]() end
   end
